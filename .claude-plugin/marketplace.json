@@ -1,0 +1,13 @@
+{
+  "name": "master-bar-local",
+  "owner": {
+    "name": "floreanalexandru54-sketch"
+  },
+  "plugins": [
+    {
+      "name": "master-bar",
+      "source": "./"
+    }
+  ],
+  "description": "The master-bar Claude Code mod."
+}
