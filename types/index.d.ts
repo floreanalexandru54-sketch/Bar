@@ -10,9 +10,15 @@ export type MasterBarSnapshot = {
   cache?: { isWarm: boolean; expiresAt?: number; ttl: '5m' | '1h' }
 }
 
-/** Where the Master prompt button stands. */
+/** Where the Master prompt and Council buttons stand (one runs at a time). */
 export type MasterBarMaster = {
   phase: 'idle' | 'working' | 'done' | 'error'
+  /** Which button the phase belongs to; absent in values stored before Council. */
+  mode?: 'master' | 'council'
+  /** The council's stage while it works: rewrites, peer review, chairman. */
+  stage?: 1 | 2 | 3
+  /** The council's combined ranking, best first, e.g. "sonnet 1.3 › opus 1.7". */
+  ranking?: string
   /** The draft as it was before the rewrite, for Undo. */
   original?: string
   /** The rewrite that was put in the box, to tell whether it is still there. */

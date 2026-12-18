@@ -1,6 +1,15 @@
 import { expect, test } from 'claude-code/testing'
 
-import { cacheState, extractPrompt, ringGlyph, ringsOf, snapshotOf } from './register'
+import {
+  aggregateRankings,
+  cacheState,
+  extractPrompt,
+  parseRanking,
+  ringGlyph,
+  ringsOf,
+  snapshotOf,
+  standingsText,
+} from './register'
 
 const NOW = 1_800_000_000_000
 
@@ -201,5 +210,122 @@ test('a failed model call leaves the draft as typed', async ($, on) => {
   expect(calls.fills).toEqual([])
   expect(draft.text).toBe('fix the login bug')
   expect(await ui.find({ type: 'Text', text: /overloaded/ })).toBeDefined()
+  await ui.unmount()
+})
+
+/* ------------------------------------------------------------------ */
+/* Council                                                              */
+/* ------------------------------------------------------------------ */
+
+const USAGE0 = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+const answered = (text: string) => ({ isAnswered: true, text, usage: USAGE0 })
+const failed = { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE0 }
+
+type Call = { model: string; system: string; prompt: string }
+
+/** A council where each member's rewrite names it, every review ranks B › A › C, and the chair answers. */
+function council(on: TestOn, draft: { text: string }, chair: (call: Call) => unknown = () => answered('<prompt>CHAIR FINAL</prompt>')) {
+  const calls: Call[] = []
+  on('clock.now', () => ({ value: NOW }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.messages', () => ({ value: [] }))
+  on('prompt.read', () => ({ value: { text: draft.text, cursor: draft.text.length } }))
+  on('prompt.fill', (_, e) => {
+    draft.text = e.text
+
+    return { isFilled: true }
+  })
+  on('model.complete', (_, e) => {
+    const call = { model: e.model, system: e.system ?? '', prompt: e.prompt }
+    calls.push(call)
+    if (call.system.startsWith('You chair')) return { value: chair(call) } as never
+    if (call.system.startsWith('You sit on a council')) {
+      return { value: answered('A is fine. B is best. C invents a file.\n\nFINAL RANKING:\n1. Candidate B\n2. Candidate A\n3. Candidate C') } as never
+    }
+
+    return { value: answered(`<prompt>rewrite by ${e.model}</prompt>`) } as never
+  })
+
+  return calls
+}
+
+test('a review ranking is parsed and the rankings are combined', () => {
+  const labels = ['A', 'B', 'C']
+  expect(parseRanking('B is good, Candidate A less.\nFINAL RANKING:\n1. Candidate C\n2. Candidate A\n3. Candidate B', labels)).toEqual(['C', 'A', 'B'])
+  expect(parseRanking('final ranking:\n1. candidate b\n2. Candidate Z\n3. Candidate B', labels)).toEqual(['B'])
+  const standings = aggregateRankings(
+    [['B', 'A', 'C'], ['B', 'C', 'A'], ['A', 'B']],
+    [
+      { label: 'A', model: 'opus' },
+      { label: 'B', model: 'sonnet' },
+      { label: 'C', model: 'haiku' },
+    ],
+  )
+  expect(standings.map(s => s.label)).toEqual(['B', 'A', 'C'])
+  expect(standingsText(standings)).toBe('sonnet 1.3 › opus 2.0 › haiku 2.5')
+})
+
+test('Council runs three stages, puts the chairman\'s prompt in the box, and Undo restores the draft', async ($, on) => {
+  const draft = { text: '' }
+  const calls = council(on, draft)
+  for (const surface of SURFACES) {
+    draft.text = 'fix the login bug'
+    calls.length = 0
+    const ui = await $.ui.mount({ ...BAND, surface })
+    await ui.press({ key: 'council' })
+
+    const rewrites = calls.filter(c => c.system.startsWith('You rewrite'))
+    const reviews = calls.filter(c => c.system.startsWith('You sit on a council'))
+    const chair = calls.filter(c => c.system.startsWith('You chair'))
+    expect(rewrites.map(c => c.model)).toEqual(['opus', 'sonnet', 'haiku'])
+    expect(reviews.length).toBe(3)
+    // Reviewers see the rewrites anonymized, never which model wrote which.
+    expect(reviews[0]?.prompt).toContain('<candidate label="B">\nrewrite by sonnet\n</candidate>')
+    expect(reviews[0]?.prompt).not.toContain('Candidate B (sonnet)')
+    expect(chair.length).toBe(1)
+    expect(chair[0]?.model).toBe('claude-opus-5-5')
+    expect(chair[0]?.prompt).toContain('1. Candidate B (average place 1.00)')
+
+    expect(draft.text).toBe('CHAIR FINAL')
+    expect(await ui.find({ type: 'Text', text: /council: sonnet 1\.0 › opus 2\.0 › haiku 3\.0/ })).toBeDefined()
+    await ui.press({ key: 'undo' })
+    expect(draft.text).toBe('fix the login bug')
+    await ui.unmount()
+  }
+})
+
+test('if the chairman fails, the best-ranked rewrite goes in the box', async ($, on) => {
+  const draft = { text: 'fix the login bug' }
+  council(on, draft, () => failed)
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'council' })
+  expect(draft.text).toBe('rewrite by sonnet')
+  await ui.unmount()
+})
+
+test('a council where no member answers leaves the draft as typed', async ($, on) => {
+  const draft = { text: 'fix the login bug' }
+  const calls: string[] = []
+  on('clock.now', () => ({ value: NOW }))
+  on('session.messages', () => ({ value: [] }))
+  on('prompt.read', () => ({ value: { text: draft.text, cursor: draft.text.length } }))
+  on('model.complete', (_, e) => {
+    calls.push(e.model)
+
+    return { value: failed } as never
+  })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'council' })
+  expect(calls).toEqual(['opus', 'sonnet', 'haiku'])
+  expect(draft.text).toBe('fix the login bug')
+  expect(await ui.find({ type: 'Text', text: /no council member answered/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('an empty draft convenes no council', async ($, on) => {
+  const calls = council(on, { text: '  ' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.press({ key: 'council' })
+  expect(calls).toEqual([])
   await ui.unmount()
 })
